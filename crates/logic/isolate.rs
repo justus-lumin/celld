@@ -71,6 +71,11 @@ pub struct IsolateLoad {
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
+    /// How long the isolate has gone with no turn and no affiliated request,
+    /// in milliseconds. Zero while either is outstanding, so an isolate
+    /// serving requests that are all awaiting I/O is not idle even though it
+    /// runs no turn.
+    pub idle_ms: u64,
 }
 
 /// Pool-wide limits, built once from configuration by the caller. The core
@@ -87,6 +92,14 @@ pub struct PoolLimits {
     pub shrink_under: usize,
     /// Ceiling on live isolates. Past it the pool queues rather than grows.
     pub max_stateless: usize,
+    /// Floor on live stateless isolates. Paced maintenance never retires
+    /// below it, so a node keeps warm compiled Workers through a quiet spell
+    /// instead of rebuilding them for the next request.
+    pub min_stateless: usize,
+    /// How long a stateless isolate must have been idle before paced
+    /// maintenance may retire it. One reap interval, so an isolate that took
+    /// any work since the previous pass is kept.
+    pub retire_idle_ms: u64,
     /// Affiliated stateless requests the node may hold at once, across every
     /// isolate. `None` leaves admission unbounded, which is only correct
     /// while something else caps concurrency.
@@ -347,4 +360,151 @@ pub fn retire(load: &PoolLoad) -> Option<IsolateId> {
         .filter(|(_, l)| l.cells == 0)
         .min_by_key(|(id, l)| (l.requests, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
+}
+
+/// Which stateless isolate paced maintenance should retire, if any.
+///
+/// [`retire`] picks the isolate cheapest to empty, which suits a cell pool
+/// reclaiming empty heaps but not a stateless one: an awaiting request has no
+/// turn, so a single isolate serving traffic looked idle, and the newest
+/// isolate (the one just warmed for current traffic) was chosen first. Under
+/// steady load every isolate was retired at its first pass and the next
+/// request paid a cold start (denoland/celld#332).
+///
+/// Here an isolate is a candidate only once it has no turn, no affiliated
+/// request and no cell, and has been idle for `retire_idle_ms`. The pool never
+/// drops below `min_stateless` live isolates, and among candidates the one
+/// idle longest goes first.
+pub fn retire_stateless(load: &PoolLoad) -> Option<IsolateId> {
+    let live = load.live_count();
+    if live <= load.limits.min_stateless {
+        return None;
+    }
+
+    let turns: usize = load.live().map(|(_, l)| l.turns).sum();
+    let remaining = live - 1;
+    if turns > remaining.saturating_mul(load.limits.shrink_under) {
+        return None;
+    }
+
+    load.live()
+        .filter(|(_, l)| {
+            l.cells == 0
+                && l.turns == 0
+                && l.requests == 0
+                && l.idle_ms >= load.limits.retire_idle_ms
+        })
+        .max_by_key(|(id, l)| (l.idle_ms, std::cmp::Reverse(*id)))
+        .map(|(id, _)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL_MS: u64 = 30_000;
+
+    fn limits(min_stateless: usize) -> PoolLimits {
+        PoolLimits {
+            grow_at: 2,
+            shrink_under: 1,
+            max_stateless: 8,
+            min_stateless,
+            retire_idle_ms: INTERVAL_MS,
+            max_requests: None,
+            max_cells: 32,
+        }
+    }
+
+    fn isolate(requests: usize, idle_ms: u64) -> IsolateLoad {
+        IsolateLoad {
+            requests,
+            idle_ms,
+            ..IsolateLoad::default()
+        }
+    }
+
+    fn pool(isolates: Vec<IsolateLoad>, min_stateless: usize) -> PoolLoad {
+        PoolLoad {
+            isolates,
+            limits: limits(min_stateless),
+        }
+    }
+
+    #[test]
+    fn the_only_isolate_is_kept_while_a_request_awaits_io() {
+        assert_eq!(retire_stateless(&pool(vec![isolate(1, 0)], 1)), None);
+    }
+
+    #[test]
+    fn the_only_isolate_is_kept_when_idle() {
+        assert_eq!(
+            retire_stateless(&pool(vec![isolate(0, 10 * INTERVAL_MS)], 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn an_isolate_with_requests_in_flight_is_never_chosen() {
+        let load = pool(vec![isolate(1, 0), isolate(0, INTERVAL_MS)], 1);
+        assert_eq!(retire_stateless(&load), Some(1));
+        let busy = pool(vec![isolate(1, 0), isolate(2, 0)], 1);
+        assert_eq!(retire_stateless(&busy), None);
+    }
+
+    #[test]
+    fn an_isolate_active_within_the_last_interval_is_kept() {
+        let load = pool(vec![isolate(0, INTERVAL_MS - 1), isolate(0, 5_000)], 1);
+        assert_eq!(retire_stateless(&load), None);
+    }
+
+    #[test]
+    fn the_isolate_idle_longest_goes_first_not_the_newest() {
+        let load = pool(
+            vec![
+                isolate(0, 3 * INTERVAL_MS),
+                isolate(0, INTERVAL_MS),
+                isolate(0, 2 * INTERVAL_MS),
+            ],
+            1,
+        );
+        assert_eq!(retire_stateless(&load), Some(0));
+    }
+
+    #[test]
+    fn the_floor_holds_more_than_one_warm_isolate_when_configured() {
+        let idle = vec![isolate(0, 5 * INTERVAL_MS), isolate(0, 5 * INTERVAL_MS)];
+        assert_eq!(retire_stateless(&pool(idle.clone(), 2)), None);
+        assert_eq!(retire_stateless(&pool(idle, 1)), Some(0));
+    }
+
+    #[test]
+    fn a_retiring_isolate_does_not_count_toward_the_floor() {
+        let mut draining = isolate(0, 5 * INTERVAL_MS);
+        draining.retiring = true;
+        let load = pool(vec![draining, isolate(0, 5 * INTERVAL_MS)], 1);
+        assert_eq!(retire_stateless(&load), None);
+    }
+
+    #[test]
+    fn an_isolate_hosting_a_cell_is_never_chosen() {
+        let mut housed = isolate(0, 5 * INTERVAL_MS);
+        housed.cells = 1;
+        let load = pool(vec![housed, isolate(0, 0)], 1);
+        assert_eq!(retire_stateless(&load), None);
+    }
+
+    #[test]
+    fn running_turns_the_rest_of_the_pool_cannot_absorb_block_retirement() {
+        let mut hot = isolate(0, 0);
+        hot.turns = 3;
+        let load = pool(vec![hot, isolate(0, 5 * INTERVAL_MS)], 1);
+        assert_eq!(retire_stateless(&load), None);
+    }
+
+    #[test]
+    fn cell_pool_reclamation_still_retires_every_empty_isolate() {
+        let load = pool(vec![isolate(0, 0)], 1);
+        assert_eq!(retire(&load), Some(0));
+    }
 }
