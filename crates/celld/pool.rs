@@ -201,8 +201,23 @@ pub struct Slot {
     // toward the collection boundary. Residency drop retires both counts.
     adopted_cells: AtomicUsize,
     retiring: AtomicBool,
+    /// When the isolate last finished a turn or released a request, in
+    /// [`activity_ms`] time. Paced retirement reads it to keep an isolate
+    /// that served work since the previous pass.
+    last_active_ms: AtomicU64,
     #[cfg(celld_internal_tests)]
     turn_observations: Mutex<Vec<String>>,
+}
+
+/// Monotonic milliseconds for isolate activity, read on the hot path of every
+/// turn. Process-local rather than the async runtime's clock, so a slot can
+/// be built or dropped on a thread that has no runtime domain.
+fn activity_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 thread_local! {
@@ -218,12 +233,24 @@ pub(crate) fn current_slot() -> Option<Arc<Slot>> {
 
 impl Slot {
     fn observe(&self) -> IsolateLoad {
+        let turns = self.turns.load(Ordering::Relaxed);
+        let requests = self.requests.load(Ordering::Relaxed);
+        let idle_ms = if turns == 0 && requests == 0 {
+            activity_ms().saturating_sub(self.last_active_ms.load(Ordering::Relaxed))
+        } else {
+            0
+        };
         IsolateLoad {
-            turns: self.turns.load(Ordering::Relaxed),
-            requests: self.requests.load(Ordering::Relaxed),
+            turns,
+            requests,
             cells: self.cells.load(Ordering::Relaxed),
             retiring: self.retiring.load(Ordering::Relaxed),
+            idle_ms,
         }
+    }
+
+    fn touch(&self) {
+        self.last_active_ms.store(activity_ms(), Ordering::Relaxed);
     }
 
     /// Enter the isolate for one turn and run `f` inside it.
@@ -246,6 +273,7 @@ impl Slot {
         struct Counted<'a>(&'a Slot);
         impl Drop for Counted<'_> {
             fn drop(&mut self) {
+                self.0.touch();
                 self.0.turns.fetch_sub(1, Ordering::Relaxed);
             }
         }
@@ -334,6 +362,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
+            last_active_ms: AtomicU64::new(activity_ms()),
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         })
@@ -366,6 +395,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(false),
+            last_active_ms: AtomicU64::new(activity_ms()),
             turn_observations: Mutex::new(Vec::new()),
         })
     }
@@ -466,6 +496,7 @@ impl Affiliation {
 
 impl Drop for Affiliation {
     fn drop(&mut self) {
+        self.0.touch();
         self.0.requests.fetch_sub(1, Ordering::Relaxed);
         // Exactly one admission waiter per freed slot: `notify_one` hands
         // the capacity to a single parked request, where waking them all
@@ -636,6 +667,7 @@ impl Pool {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
+            last_active_ms: AtomicU64::new(activity_ms()),
             #[cfg(celld_internal_tests)]
             turn_observations: Mutex::new(Vec::new()),
         });
@@ -762,7 +794,7 @@ impl Pool {
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one();
+        self.retire_one(celld_logic::isolate::retire_stateless);
         self.free_retired();
     }
 
@@ -798,7 +830,7 @@ impl Pool {
             );
             return;
         };
-        while self.retire_one() {}
+        while self.retire_one(celld_logic::isolate::retire) {}
         self.free_retired();
     }
 
@@ -829,8 +861,8 @@ impl Pool {
             .all(|slot| slot.worker.try_lock().is_ok_and(|worker| worker.is_none()))
     }
 
-    fn retire_one(&self) -> bool {
-        let Some(id) = celld_logic::isolate::retire(&self.load()) else {
+    fn retire_one(&self, choose: fn(&PoolLoad) -> Option<IsolateId>) -> bool {
+        let Some(id) = choose(&self.load()) else {
             return false;
         };
         let slot = self.get(id);

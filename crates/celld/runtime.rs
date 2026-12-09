@@ -463,6 +463,12 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         grow_at: GROW_AT,
         shrink_under: SHRINK_UNDER,
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),
+        // One warm isolate by default: rebuilding a Worker costs far more
+        // than holding one idle heap. Zero lets an idle node drop them all.
+        min_stateless: crate::env_vars::optional("CELLD_MIN_STATELESS_ISOLATES")
+            .expect("validated runtime limit")
+            .unwrap_or(1),
+        retire_idle_ms: REAP_INTERVAL.as_millis() as u64,
         max_requests: env_usize("CELLD_MAX_REQUESTS"),
         // This is an engine blast-radius policy. The resident-cell and RSS
         // limits are the operator controls for node memory.
