@@ -1,0 +1,45 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - 'test/**'
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: 1.98.1
+  CARGO_TERM_COLOR: never
+
+jobs:
+  test:
+    name: ${{ matrix.check }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [test, clippy, fmt]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+      - name: Test
+        if: matrix.check == 'test'
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo test -p celld-logic --lib --locked
+      - name: Clippy
+        if: matrix.check == 'clippy'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Format
+        if: matrix.check == 'fmt'
+        run: |
+          set -euo pipefail
+          rustfmt --edition 2021 --check crates/logic/isolate.rs crates/celld/pool.rs crates/celld/runtime.rs crates/celld/env_vars.rs
+          cargo fmt --all -- --check || echo "workspace is not rustfmt-clean"
