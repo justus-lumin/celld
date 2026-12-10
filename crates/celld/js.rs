@@ -2380,6 +2380,37 @@ struct HeapLimitState {
     /// recovery clears that flag at the next turn.
     #[cfg(celld_internal_tests)]
     forced_admission_refusal: AtomicBool,
+    /// Set only for a Dynamic Worker: reaching the limit ends the execution
+    /// with a memory-limit error, as the CPU watchdog does, rather than
+    /// condemning the isolate and letting the heap keep growing.
+    stop: Option<HeapLimitStop>,
+}
+
+/// What `near_heap_limit` needs to terminate a Dynamic Worker's execution.
+struct HeapLimitStop {
+    isolate: v8::IsolateHandle,
+    runtime_state: Weak<ActorRuntimeState>,
+    limit_megabytes: usize,
+}
+
+impl HeapLimitStop {
+    fn terminate(&self) {
+        if let Some(runtime_state) = self.runtime_state.upgrade() {
+            if let Ok(mut termination) = runtime_state.termination.lock() {
+                if termination.is_none() {
+                    *termination = Some(ExecutionTermination {
+                        error: format!(
+                            "Worker exceeded memory limit of {} MB",
+                            self.limit_megabytes
+                        ),
+                        actor_scope: None,
+                        context_id: None,
+                    });
+                }
+            }
+        }
+        self.isolate.terminate_execution();
+    }
 }
 
 impl HeapLimitState {
@@ -2858,6 +2889,9 @@ extern "C" fn near_heap_limit(
     // removes this callback before the isolate (and its slots) are destroyed.
     let state = unsafe { &*(data as *const HeapLimitState) };
     state.excessively_exceeded.store(true, Ordering::Relaxed);
+    if let Some(stop) = &state.stop {
+        stop.terminate();
+    }
     // V8 fatally aborts the process if a near-limit callback does not extend
     // the limit. This reserve lets JS observe condemnation and unwind.
     //
@@ -5815,13 +5849,6 @@ impl Worker {
         // Dynamic `import()` of builtin specifiers; per-import()-call only.
         isolate.set_host_import_module_dynamically_callback(host_import_module_dynamically);
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
-        let heap_limit_state = Arc::new(HeapLimitState {
-            excessively_exceeded: AtomicBool::new(false),
-            limit: original_heap_limit,
-            last_gc_nudge: Mutex::new(None),
-            #[cfg(celld_internal_tests)]
-            forced_admission_refusal: AtomicBool::new(false),
-        });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
             egress: config.egress.clone(),
@@ -5829,6 +5856,19 @@ impl Worker {
             tail_reporting: config.tail_reporting,
             script_name: script_name.to_string(),
             ..Default::default()
+        });
+        let stop = (config.origin == WorkerOrigin::Dynamic).then(|| HeapLimitStop {
+            isolate: isolate.thread_safe_handle(),
+            runtime_state: Arc::downgrade(&runtime_state),
+            limit_megabytes: v8_heap_limit_bytes() / (1024 * 1024),
+        });
+        let heap_limit_state = Arc::new(HeapLimitState {
+            excessively_exceeded: AtomicBool::new(false),
+            limit: original_heap_limit,
+            last_gc_nudge: Mutex::new(None),
+            #[cfg(celld_internal_tests)]
+            forced_admission_refusal: AtomicBool::new(false),
+            stop,
         });
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
